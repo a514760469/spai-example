@@ -71,7 +71,10 @@ management:
     metrics:
         tags:
             application: ${spring.application.name}
-
+        distribution:
+            percentiles-histogram:
+              http.server.requests: true
+              shopping.tool.duration: true
 logging:
     level:
         org.springframework.jdbc.core.JdbcTemplate: debug
