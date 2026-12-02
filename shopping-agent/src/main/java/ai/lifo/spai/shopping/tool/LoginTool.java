@@ -82,14 +82,13 @@ public class LoginTool {
                 );
             }
 
-            // 服务端容器是 UTC，expiresAt 是无时区的 LocalDateTime 字符串，必须按 UTC 解析
             long expiresAt = LocalDateTime.parse(resp.expiresAt())
                     .toInstant(ZoneOffset.UTC)
                     .toEpochMilli();
 
             credentialStore.save(threadId, resp.sessionId(), phoneNumber, expiresAt);
 
-            log.info("login success, thread={}", threadId);   // 不 log sessionId
+            log.info("login success, thread={}", threadId);
 
             return "{\"status\":\"success\",\"message\":\"登录成功，后续操作无需再提供凭证\"}";
         }

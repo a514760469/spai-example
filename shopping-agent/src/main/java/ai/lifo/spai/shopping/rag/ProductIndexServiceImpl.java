@@ -1,6 +1,5 @@
 package ai.lifo.spai.shopping.rag;
 
-import ai.lifo.spai.shopping.config.VectorStoreConfiguration;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.VectorStore;

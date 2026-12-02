@@ -11,7 +11,7 @@ import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
-import java.util.Map;
+import java.util.Optional;
 
 /**
  * 按需召回用户长期记忆：身份由当前 thread 的登录凭证决定，模型无法也无需传用户标识。
@@ -40,11 +40,12 @@ public class MemoryRecallTool {
                 .get(ToolContextConstants.AGENT_CONFIG_CONTEXT_KEY);
         String parentThread = ThreadIds.parent(config.threadId().orElse(null));
 
-        var credential = parentThread == null ? java.util.Optional.<CredentialStore.Credential>empty()
-                : credentialStore.find(parentThread);
+        var credential = parentThread == null ? Optional.<CredentialStore.Credential>empty() : credentialStore.find(parentThread);
+
         if (credential.isEmpty()) {
             return "{\"status\":\"no_login\",\"message\":\"用户尚未登录，无可用记忆\"}";
         }
+
         try {
             List<MemoryService.MemoryHit> hits = memoryService.recall(credential.get().phoneNumber(), query, RECALL_TOP_K);
             if (hits.isEmpty()) {
