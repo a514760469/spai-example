@@ -4,6 +4,17 @@
 
 项目目标不是简单调用大模型 API，而是把 AI Agent 放进一个可运行、可恢复、可观测、可评测的工程化后端体系中：使用 MySQL 保存图执行 checkpoint，使用 Redis 承载商品与记忆向量索引，使用 MCP 接入电商 mock 服务，并通过 HITL、幂等账本、凭证隔离、SSE 流式协议把交易链路补齐。
 
+## 亮点速览
+
+| 维度 | 结果 |
+| --- | --- |
+| 多 Agent 编排 | Supervisor + 导购 / 交易 / 售后 三个子 Agent，条件边路由，MCP 工具层 |
+| 中断可恢复 | HITL 中断态落 MySQL checkpoint，支持进程重启、多实例、跨进程恢复审批 |
+| 检索质量 | 自建 15 条口语化评测集：**Recall@5 = 0.818，MRR = 0.883**（整串 LIKE 基线为 0） |
+| 端到端质量 | 5 个 E2E 场景（HITL×2 / 长期记忆×2 / 凭证隔离×1）LLM 评审均分 **4.80 / 5** |
+| 框架深度 | 定位并规避 graph-core 1.1.2.2 两处 fail-silent 行为，见[框架级问题](#框架级问题与规避) |
+| 交易安全 | 凭证不进模型上下文、写操作幂等账本、事务化会话清理 |
+
 ---
 
 ## 核心能力
@@ -41,6 +52,93 @@
 
 ## 架构概览
 
+### 系统拓扑
+
+```mermaid
+flowchart TB
+    FE["chat.html<br/>SSE 流式渲染"]
+
+    subgraph APP["shopping-agent :8080"]
+        CC["ChatController<br/>/chat/stream · /chat/resume"]
+        subgraph G["StateGraph · shopping-supervisor"]
+            IR["intent_router"]
+            GA["guide-agent"]
+            TA["trade-agent"]
+            AS["after-sale-agent"]
+            IR -->|GUIDE| GA
+            IR -->|TRADE| TA
+            IR -->|AFTER_SALE| AS
+        end
+        CI["CredentialInjectingToolCallback<br/>sessionId 自动注入 · schema 裁剪"]
+        IDP["IdempotentToolCallback<br/>写操作幂等账本"]
+        CC --> G
+        GA --> CI
+        TA --> CI
+        AS --> CI
+        CI --> IDP
+    end
+
+    FE -->|"POST /chat/stream · /chat/resume"| CC
+    CC -->|"SSE 类型化帧"| FE
+
+    IDP -->|"MCP over SSE"| MOCK["MockEcomMCPServer :8000"]
+    MOCK --> BIZ["商品 · 购物车 · 订单 · 支付 · 售后"]
+
+    G -.->|checkpoint| DB[("MySQL<br/>GRAPH_THREAD · GRAPH_CHECKPOINT<br/>user_memory · tool_write_ledger")]
+    GA -.->|productRagSearch| RDS[("Redis Vector<br/>product-idx · user-memory-idx")]
+```
+
+### 一次 HITL 中断与恢复
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 浏览器
+    participant C as ChatController
+    participant P as shopping-supervisor
+    participant S as trade-agent
+    participant M as MockEcomMCPServer
+    participant DB as MySQL checkpoint
+
+    U->>C: POST /chat/stream {threadId: T, message}
+    C->>P: stream(inputs, config)
+    P->>P: intent_router 路由 → TRADE
+    P->>S: 执行 trade-agent（threadId = T_subgraph_trade-agent）
+    S->>M: initiatePayment(...)
+    M-->>S: 需要人工确认
+    S->>DB: 写中断 checkpoint（父图 T，子图 T_subgraph_trade-agent）
+    P-->>C: interrupt 帧
+    C-->>U: SSE interrupt {feedbackId, 参数摘要}
+
+    Note over U,DB: 审批可能发生在进程重启 / 换实例之后
+
+    U->>C: POST /chat/resume {threadId: T, feedbacks: [APPROVED]}
+    C->>P: updateState(T, 反馈) + stream(null, config)
+    P->>DB: 读父 checkpoint T → next = trade-agent（ResumableSubGraphAction）
+    P->>S: 重新执行子图节点（携 resume 标记）
+    S->>DB: 读子图 checkpoint T_subgraph_trade-agent
+    S->>M: 继续执行 initiatePayment
+    M-->>S: 支付成功
+    S-->>P: 结果合并回父状态
+    P-->>C: delta / done 帧
+    C-->>U: SSE done
+```
+
+### 状态与存储键
+
+| 数据 | 存储 | Key / 表 |
+| --- | --- | --- |
+| 父图 checkpoint | MySQL | `GRAPH_CHECKPOINT`，threadId = `T` |
+| 子图 checkpoint | MySQL | threadId = `T_subgraph_<agentName>` |
+| 长期记忆（权威） | MySQL | `user_memory` |
+| 长期记忆（向量副本） | Redis | `user-memory-idx` |
+| 商品向量索引 | Redis | `product-idx` |
+| 写操作幂等账本 | MySQL | `tool_write_ledger` |
+| 父会话列表 | MySQL | `GRAPH_THREAD` |
+
+<details>
+<summary>文本版拓扑（终端环境备用）</summary>
+
 ```text
 浏览器 /chat.html
       |
@@ -70,6 +168,8 @@
   Redis:  product-idx / user-memory-idx
   DashScope: chat、embedding、rerank
 ```
+
+</details>
 
 ---
 
@@ -492,6 +592,82 @@ curl -X POST http://localhost:8080/rag/reindex
 
 ---
 
+## 框架级问题与规避
+
+以下结论针对 `spring-ai-alibaba-graph-core:1.1.2.2`，通过依赖字节码反编译 + 运行时断点调试确认，非文档转述。
+
+### 1. `OverAllState.input()` 静默丢弃未注册 key
+
+**现象**：HITL 恢复时，checkpoint 里明明有反馈值，节点里 `state.value(...)` 读到 empty，且无任何异常和日志。
+
+**根因**：`input(Map)` 用 `filter(keyStrategies::containsKey)` 过滤，未注册的 key 被直接丢弃：
+
+```java
+input.keySet().stream()
+    .filter(key -> keyStrategies.containsKey(key))
+    .forEach(key -> this.data.put(key, keyStrategies.get(key).apply(value(key, null), input.get(key))));
+```
+
+更隐蔽的是两条合并路径语义相反：
+
+| 路径 | 入口 | 未知 key 处理 |
+| --- | --- | --- |
+| 注入 | `CompiledGraph.updateState` → `OverAllState.updateState`（静态） | 默认 `REPLACE`，照写 |
+| 恢复 | `GraphRunnerContext` → `OverAllState.input()`（实例） | 静默丢弃 |
+
+于是出现"**写得进 checkpoint、读不出来**"的静默失败。
+
+**规避**：`HumanFeedbackDispatcher.STATE_KEY` 统一为常量；父图与子图的 `KeyStrategyFactory` **都**注册该 key（两处都不可省）；启动时断言 `keyStrategyMap` 覆盖全部业务 key。
+
+### 2. `node_async()` 包装丢失 `InterruptableAction`
+
+**根因**：`node_async(NodeActionWithConfig)` 返回纯 lambda，不实现 `InterruptableAction`；而 `NodeExecutor` 通过 `action instanceof InterruptableAction` 判断是否可中断——检查不通过，`interrupt()` 永不触发，且无提示。
+
+**规避**：直接注册实现 `InterruptableAction` 的节点实例，或使用会保留该接口的 `of(...)` 包装。
+
+### 3. 子图中断恢复的三条隐式契约
+
+| 契约 | 不满足时 |
+| --- | --- |
+| 父子图注入**同一个** `CheckpointSaver` 实例（框架以 `==` 引用比较判定） | 子图 threadId 不加 `_subgraph_` 后缀：单个子图可能看似正常，多个子图会共用父线程、checkpoint 互相覆盖 |
+| 子图 threadId 为 `{父threadId}_subgraph_{节点名}` | 恢复时找不到子图 checkpoint |
+| resume 必须由父图发起 | 直接恢复子图会丢失父图后续流程与状态合并 |
+
+**规避**：父子图共享同一个 `MysqlSaver` bean（本项目的做法），并在启动时断言。
+
+---
+
+## 评测
+
+### RAG 召回（15 条人工标注评测集）
+
+| 链路 | Recall@5 | MRR |
+| --- | --- | --- |
+| embedding 召回 + rerank 精排 | **0.818** | **0.883** |
+| 系统原有整串 LIKE 检索（基线） | 0.000 | 0.000 |
+
+- **评测集**：15 条口语化查询（如"岳父爱喝茶，过节拎什么有面子"），金标为真实商品目录内人工标注的商品 ID，非商品名查询
+- **指标定义**：`Recall@5 = |top5 ∩ gold| / min(5, |gold|)`；`MRR = 首个命中名次的倒数，15 条取平均`
+- **被测入口**：`ProductRagSearchTool`，即模型实际看到的内容
+- **复现**：`mvn -pl shopping-agent test -Dtest=RagRecallEvalTest`
+- **已知短板**：1 条长尾查询零命中；基线为整串 LIKE 而非分词 / BM25，代表系统现状而非理论下限
+
+### 端到端（LLM-as-judge）
+
+| 场景 | 类别 | 程序断言 | LLM 评审 | 得分 |
+| --- | --- | --- | --- | --- |
+| hitl-payment-approve | HITL | PASS | PASS | 5.0 |
+| hitl-cancel-reject | HITL | PASS | PASS | 5.0 |
+| memory-extract | 长期记忆 | PASS | PASS | 5.0 |
+| memory-recall | 长期记忆 | PASS | PASS | 5.0 |
+| orders-after-login | 凭证隔离 | PASS | PASS | 4.0 |
+
+均分 **4.80 / 5**。复现：`mvn -pl shopping-agent test -Dtest=AgentE2eEvalTest`
+
+> LLM 评审为另一个模型按 rubric 打分，与 Recall 这类确定性指标性质不同，存在随机性。
+
+---
+
 ## 测试
 
 ### 单元测试
@@ -661,6 +837,19 @@ shopping-agent/
 ```
 
 
+
+## 限制与后续
+
+
+| 限制 | 说明 | 后续 |
+| --- | --- | --- |
+| 单机部署 | 未做多实例压测与一致性验证；多实例恢复是设计目标，未做长时间稳定性验证 | 补多实例并发审批场景测试 |
+| 评测集规模小 | RAG 评测仅 15 条，单条用例翻转约影响 ±5 个点 | 扩到 30~50 条，并补分词 / BM25 基线 |
+| HITL 单级审批 | 只有一级人工确认，无多级审批流 | 引入审批链与超时策略 |
+| 记忆抽取为异步 best-effort | 失败不回滚，不阻塞主流程 | 增加抽取失败重试与人工校正入口 |
+| Mock 交易 | 金额、订单、支付状态均来自 mock 服务 | — |
+
+---
 
 ## 说明
 
