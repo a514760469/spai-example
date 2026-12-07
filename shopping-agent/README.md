@@ -137,7 +137,7 @@ sequenceDiagram
 | 父会话列表 | MySQL | `GRAPH_THREAD` |
 
 <details>
-<summary>文本版拓扑（终端环境备用）</summary>
+<summary>文本版拓扑</summary>
 
 ```text
 浏览器 /chat.html
